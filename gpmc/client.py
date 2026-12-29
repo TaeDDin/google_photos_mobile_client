@@ -2,11 +2,14 @@ import mimetypes
 import os
 import re
 import signal
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
-from typing import Literal, TypedDict
+from threading import Lock
+from typing import IO, Any, Literal, TypedDict
 
 from rich.console import Group
 from rich.live import Live
@@ -29,12 +32,17 @@ from .db import Storage
 from .db_update_parser import parse_db_update
 from .exceptions import SyncCycleError
 from .hash_handler import calculate_sha1_hash, convert_sha1_hash
+from .models import MediaItem
 
 # Make Ctrl+C work for cancelling threads
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 
+ALBUM_ITEM_LIMIT = 20000  # Maximum number of items per album
+ALBUM_BATCH_SIZE = 500  # Number of items to add per API call
+
 
 LogLevel = Literal["INFO", "DEBUG", "WARNING", "ERROR", "CRITICAL"]
+UploadPhase = Literal["hashing", "checking", "uploading", "finalizing", "complete", "skipped", "error"]
 
 
 class UploadOptions(TypedDict, total=False):
@@ -49,12 +57,51 @@ class UploadOptions(TypedDict, total=False):
 TargetMapping = Mapping[Path, bytes | str | None | UploadOptions]
 
 
+class UploadProgressEvent(TypedDict):
+    """Machine-readable progress for an upload operation."""
+
+    version: int
+    type: Literal["progress"]
+    operation: Literal["upload"]
+    phase: UploadPhase
+    path: str
+    filename: str
+    bytes_completed: int
+    bytes_total: int
+
+
+ProgressCallback = Callable[[UploadProgressEvent], None]
+
+
+class _ProgressReader:
+    """Proxy a binary file and periodically report bytes consumed by requests."""
+
+    def __init__(self, file: IO[bytes], total: int, callback: Callable[[int, int], None]) -> None:
+        self._file = file
+        self._total = total
+        self._callback = callback
+        self._completed = 0
+        self._last_report = 0.0
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._file.read(size)
+        self._completed += len(data)
+        now = time.monotonic()
+        if now - self._last_report >= 0.25 or not data or self._completed >= self._total:
+            self._last_report = now
+            self._callback(self._completed, self._total)
+        return data
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._file, name)
+
+
 class Client:
-    """Google Photos client based on reverse engineered mobile API."""
+    """Google Photos Mobile Client based on the reverse-engineered mobile API."""
 
     def __init__(self, auth_data: str = "", proxy: str = "", language: str = "", timeout: int = DEFAULT_TIMEOUT, log_level: LogLevel = "INFO") -> None:
         """
-        Google Photos client based on reverse engineered mobile API.
+        Google Photos Mobile Client based on the reverse-engineered mobile API.
 
         Args:
             auth_data: Google authentication data string. If not provided, will attempt to use
@@ -81,6 +128,7 @@ class Client:
         self.api = Api(self.auth_data, proxy=proxy, language=self.language, timeout=timeout)
         self.cache_dir = Path.home() / ".gpmc" / email
         self.db_path = self.cache_dir / "storage.db"
+        self._log_lock = Lock()
 
     def _handle_auth_data(self, auth_data: str | None) -> str:
         """
@@ -104,8 +152,29 @@ class Client:
 
         raise ValueError("`GP_AUTH_DATA` environment variable not set. Create it or provide `auth_data` as an argument.")
 
+    def _log_failed_or_skipped(self, filepath: str, status: str, reason: str) -> None:
+        """Log a failed or skipped file to the dedicated log."""
+        log_file = Path("failed_skipped_files.log")
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._log_lock:
+            try:
+                with log_file.open("a", encoding="utf-8") as f:
+                    f.write(f"[{timestamp}] {status}: {filepath} - {reason}\n")
+            except Exception as e:
+                self.logger.debug(f"Failed to write to failed/skipped files log: {e}")
+
     def _upload_file(
-        self, file_path: str | Path, hash_value: bytes | str | None, progress: Progress, force_upload: bool, use_quota: bool, saver: bool, delete_from_host: bool = False, filename: str | None = None
+        self,
+        file_path: str | Path,
+        hash_value: bytes | str | None,
+        progress: Progress,
+        force_upload: bool,
+        use_quota: bool,
+        saver: bool,
+        delete_from_host: bool = False,
+        filename: str | None = None,
+        skip_existing_filenames: bool = False,
+        progress_callback: ProgressCallback | None = None,
     ) -> dict[str, str]:
         """
         Upload a single file to Google Photos.
@@ -120,6 +189,7 @@ class Client:
             saver: Upload files in storage saver quality.
             delete_from_host: Whether to delete the file from host immediately after successful upload.
             filename: Custom filename to use instead of the actual filename.
+            skip_existing_filenames: Skip uploading if a file with the same name already exists in local cache.
 
         Returns:
             dict[str, str]: A dictionary mapping the absolute file path to its Google Photos media key.
@@ -131,18 +201,39 @@ class Client:
         """
 
         file_path = Path(file_path)
-        file_size = file_path.stat().st_size
-        effective_filename = filename if filename else file_path.name
-
         file_progress_id = progress.add_task(description="")
-        if hash_value:
-            hash_bytes, hash_b64 = convert_sha1_hash(hash_value)
-        else:
-            hash_bytes, hash_b64 = calculate_sha1_hash(file_path, progress, file_progress_id)
         try:
+            file_size = file_path.stat().st_size
+            effective_filename = filename if filename else file_path.name
+
+            def report(phase: UploadPhase, completed: int = 0) -> None:
+                if not progress_callback:
+                    return
+                event: UploadProgressEvent = {
+                    "version": 1,
+                    "type": "progress",
+                    "operation": "upload",
+                    "phase": phase,
+                    "path": file_path.absolute().as_posix(),
+                    "filename": effective_filename,
+                    "bytes_completed": completed,
+                    "bytes_total": file_size,
+                }
+                try:
+                    progress_callback(event)
+                except Exception as error:
+                    self.logger.warning(f"Progress callback failed: {error}")
+
+            if hash_value:
+                hash_bytes, hash_b64 = convert_sha1_hash(hash_value)
+            else:
+                hash_bytes, hash_b64 = calculate_sha1_hash(file_path, progress, file_progress_id, lambda completed, _total: report("hashing", completed))
+
             if not force_upload:
+                report("checking")
                 progress.update(task_id=file_progress_id, description=f"Checking: {file_path.name}")
                 if remote_media_key := self.api.find_remote_media_by_hash(hash_bytes):
+                    report("skipped", file_size)
                     if delete_from_host:
                         self.logger.info(f"{file_path} deleting from host")
                         file_path.unlink()
@@ -152,7 +243,9 @@ class Client:
             progress.reset(task_id=file_progress_id)
             progress.update(task_id=file_progress_id, description=f"Uploading: {file_path.name}")
             with progress.open(file_path, "rb", task_id=file_progress_id) as file:
-                upload_response = self.api.upload_file(file=file, upload_token=upload_token)
+                report("uploading")
+                upload_response = self.api.upload_file(file=_ProgressReader(file, file_size, lambda completed, _total: report("uploading", completed)), upload_token=upload_token)
+            report("finalizing", file_size)
             progress.update(task_id=file_progress_id, description=f"Finalizing Upload: {file_path.name}")
             last_modified_timestamp = int(file_path.stat().st_mtime)
             model = "Pixel XL"
@@ -171,12 +264,43 @@ class Client:
                 quality=quality,
             )
 
+            # Record the uploaded file in local remote_media cache database
+            try:
+                mimetype, _ = mimetypes.guess_type(file_path)
+                is_video = mimetype and mimetype.startswith("video/")
+                item_type = 2 if is_video else 1
+
+                new_item = MediaItem(
+                    media_key=media_key,
+                    file_name=effective_filename,
+                    dedup_key="",
+                    is_canonical=True,
+                    type=item_type,
+                    caption="",
+                    collection_id="",
+                    size_bytes=file_size,
+                    quota_charged_bytes=0,
+                    origin="",
+                    content_version=1,
+                    utc_timestamp=last_modified_timestamp,
+                    server_creation_timestamp=last_modified_timestamp,
+                )
+                with Storage(self.db_path) as storage:
+                    storage.update([new_item])
+            except Exception as db_err:
+                self.logger.debug(f"Failed to record uploaded media in database cache: {db_err}")
+
             # Delete file immediately after successful upload if requested
             if delete_from_host:
                 self.logger.info(f"{file_path} deleting from host")
                 file_path.unlink()
 
+            report("complete", file_size)
             return {file_path.absolute().as_posix(): media_key}
+        except Exception as e:
+            self.logger.error(f"Error uploading file {file_path}: {e}")
+            self._log_failed_or_skipped(file_path.absolute().as_posix(), "FAIL", str(e))
+            raise
         finally:
             progress.update(file_progress_id, visible=False)
 
@@ -287,6 +411,7 @@ class Client:
         self,
         target: str | Path | Sequence[str | Path] | TargetMapping,
         album_name: str | None = None,
+        album_id: str | None = None,
         use_quota: bool = False,
         saver: bool = False,
         recursive: bool = False,
@@ -299,6 +424,8 @@ class Client:
         filter_regex: bool = False,
         filter_ignore_case: bool = False,
         filter_path: bool = False,
+        skip_existing_filenames: bool = False,
+        progress_callback: ProgressCallback | None = None,
     ) -> dict[str, str]:
         """
         Upload one or more files or directories to Google Photos.
@@ -324,6 +451,11 @@ class Client:
                         - '/foo/bar/foo/image3.jpg' will be placed in a 'foo' album, distinct from the first 'foo' album.
 
                 Defaults to None.
+            album_id:
+                If provided, the uploaded media will be added to the existing album with this media key,
+                instead of creating a new one. Mutually exclusive with `album_name`.
+
+                Defaults to None.
             use_quota: Uploaded files will count against your Google Photos storage quota. Defaults to False.
             saver: Upload files in storage saver quality. Defaults to False.
             recursive: Whether to recursively search for media files in subdirectories.
@@ -339,6 +471,8 @@ class Client:
             filter_regex: If True, treat the expression as a regular expression.
             filter_ignore_case: If True, perform case-insensitive matching.
             filter_path: If True, check for matches in the full path instead of just the filename.
+            skip_existing_filenames: If True, syncs cache first and skips duplicate filenames.
+            progress_callback: Optional callback receiving versioned upload progress events.
 
         Returns:
             dict[str, str]: A dictionary mapping absolute file paths to their Google Photos media keys.
@@ -349,8 +483,15 @@ class Client:
 
         Raises:
             TypeError: If `target` is not a file path, directory path, or a sequence of such paths.
-            ValueError: If no valid media files are found to upload.
+            ValueError: If no valid media files are found to upload, or if both `album_name` and `album_id` are given.
         """
+        if album_name and album_id:
+            raise ValueError("`album_name` and `album_id` are mutually exclusive.")
+
+        if skip_existing_filenames:
+            self.logger.info("Synchronizing local media cache from Google Photos...")
+            self.update_cache(show_progress=show_progress)
+
         path_hash_pairs = self._handle_target_input(
             target,
             recursive,
@@ -369,9 +510,13 @@ class Client:
             use_quota=use_quota,
             saver=saver,
             delete_from_host=delete_from_host,
+            skip_existing_filenames=skip_existing_filenames,
+            progress_callback=progress_callback,
         )
 
-        if album_name:
+        if album_id:
+            self.add_to_existing_album(list(results.values()), album_id, show_progress)
+        elif album_name:
             self._handle_album_creation(results, album_name, show_progress)
 
         return results
@@ -490,7 +635,18 @@ class Client:
         finally:
             progress.update(hash_calc_progress_id, visible=False)
 
-    def _upload_concurrently(self, path_hash_pairs: TargetMapping, threads: int, show_progress: bool, force_upload: bool, use_quota: bool, saver: bool, delete_from_host: bool) -> dict[str, str]:
+    def _upload_concurrently(
+        self,
+        path_hash_pairs: TargetMapping,
+        threads: int,
+        show_progress: bool,
+        force_upload: bool,
+        use_quota: bool,
+        saver: bool,
+        delete_from_host: bool,
+        skip_existing_filenames: bool = False,
+        progress_callback: ProgressCallback | None = None,
+    ) -> dict[str, str]:
         """
         Upload files concurrently to Google Photos.
 
@@ -503,6 +659,7 @@ class Client:
             use_quota: Count uploads against storage quota.
             saver: Upload in storage saver quality.
             delete_from_host: Delete each file immediately after successful upload.
+            skip_existing_filenames: Skip uploading if filename exists in local cache DB.
 
         Returns:
             dict[str, str]: Dictionary mapping file paths to media keys.
@@ -510,6 +667,47 @@ class Client:
         Note:
             Failed uploads are logged but don't stop the overall process.
         """
+        if skip_existing_filenames:
+            # Collect all filenames from the current upload batch
+            batch_filenames = set()
+            for path, value in path_hash_pairs.items():
+                filename = value.get("filename") if isinstance(value, dict) else None
+                effective_filename = filename if filename else path.name
+                batch_filenames.add(effective_filename)
+
+            # Query database only for filenames present in the current batch (using index-only chunked IN queries)
+            existing_filenames = set()
+            try:
+                batch_filenames_list = list(batch_filenames)
+                chunk_size = 500
+                with Storage(self.db_path) as storage:
+                    for i in range(0, len(batch_filenames_list), chunk_size):
+                        chunk = batch_filenames_list[i : i + chunk_size]
+                        placeholders = ", ".join("?" * len(chunk))
+                        query = f"SELECT file_name FROM remote_media WHERE file_name IN ({placeholders})"
+                        cursor = storage.conn.execute(query, chunk)
+                        existing_filenames.update(row[0] for row in cursor.fetchall())
+            except Exception as e:
+                self.logger.error(f"Failed to query existing filenames from cache database: {e}")
+                raise
+
+            seen_in_batch = set()
+            filtered_pairs = {}
+            for path, value in list(path_hash_pairs.items()):
+                filename = value.get("filename") if isinstance(value, dict) else None
+                effective_filename = filename if filename else path.name
+
+                if effective_filename in existing_filenames or effective_filename in seen_in_batch:
+                    self.logger.warning(f"Filename '{effective_filename}' already exists in destination. Skipping file: {path.name}")
+                    self._log_failed_or_skipped(path.absolute().as_posix(), "SKIP", "Filename already exists in destination")
+                else:
+                    seen_in_batch.add(effective_filename)
+                    filtered_pairs[path] = value
+            path_hash_pairs = filtered_pairs
+
+        if not path_hash_pairs:
+            return {}
+
         uploaded_files = {}
         overall_progress = Progress(
             TextColumn("[bold yellow]Files processed:"),
@@ -546,7 +744,17 @@ class Client:
                     filename = None
                 futures[
                     executor.submit(
-                        self._upload_file, path, hash_value, progress=file_progress, force_upload=force_upload, use_quota=use_quota, saver=saver, delete_from_host=delete_from_host, filename=filename
+                        self._upload_file,
+                        path,
+                        hash_value,
+                        progress=file_progress,
+                        force_upload=force_upload,
+                        use_quota=use_quota,
+                        saver=saver,
+                        delete_from_host=delete_from_host,
+                        filename=filename,
+                        skip_existing_filenames=skip_existing_filenames,
+                        progress_callback=progress_callback,
                     )
                 ] = (path, value)
             for future in as_completed(futures):
@@ -555,6 +763,23 @@ class Client:
                     media_key_dict = future.result()
                     uploaded_files = uploaded_files | media_key_dict
                 except Exception as e:
+                    if progress_callback:
+                        failed_path = Path(target[0])
+                        try:
+                            progress_callback(
+                                {
+                                    "version": 1,
+                                    "type": "progress",
+                                    "operation": "upload",
+                                    "phase": "error",
+                                    "path": failed_path.absolute().as_posix(),
+                                    "filename": failed_path.name,
+                                    "bytes_completed": 0,
+                                    "bytes_total": failed_path.stat().st_size,
+                                }
+                            )
+                        except Exception as error:
+                            self.logger.warning(f"Progress callback failed: {error}")
                     self.logger.error(f"Error uploading file {target[0]}: {e}")
                     upload_error_count += 1
                     overall_progress.update(task_id=overall_task_id, description=f"[bold red] Errors: {upload_error_count}")
@@ -617,21 +842,13 @@ class Client:
             requests.HTTPError: If the API request fails.
             ValueError: If media_keys is empty.
         """
-        album_limit = 20000  # Maximum number of items per album
-        batch_size = 500  # Number of items to process per API call
         album_keys = []
         album_counter = 1
 
-        if len(media_keys) > album_limit:
-            self.logger.warning(f"{len(media_keys)} items exceed the album limit of {album_limit}. They will be split into multiple albums.")
+        if len(media_keys) > ALBUM_ITEM_LIMIT:
+            self.logger.warning(f"{len(media_keys)} items exceed the album limit of {ALBUM_ITEM_LIMIT}. They will be split into multiple albums.")
 
-        # Initialize progress bar
-        progress = Progress(
-            TextColumn("{task.description}"),
-            SpinnerColumn(),
-            MofNCompleteColumn(),
-            TimeElapsedColumn(),
-        )
+        progress = self._album_progress()
         task = progress.add_task(f"[bold yellow]Adding items to album[/bold yellow] [cyan]{album_name}[/cyan]:", total=len(media_keys))
 
         context = (show_progress and Live(progress)) or nullcontext()
@@ -642,34 +859,78 @@ class Client:
         self.update_cache(show_progress=False)
 
         with context:
-            for i in range(0, len(media_keys), album_limit):
-                album_batch = media_keys[i : i + album_limit]
+            for i in range(0, len(media_keys), ALBUM_ITEM_LIMIT):
+                album_batch = media_keys[i : i + ALBUM_ITEM_LIMIT]
                 # Add a suffix if media_keys will not fit into a single album
-                current_album_name = f"{album_name} {album_counter}" if len(media_keys) > album_limit else album_name
-                current_album_key = None
+                current_album_name = f"{album_name} {album_counter}" if len(media_keys) > ALBUM_ITEM_LIMIT else album_name
 
                 with Storage(self.db_path) as storage:
                     existing_collection = storage.get_collection_by_title(current_album_name)
-                    if existing_collection:
-                        current_album_key = existing_collection.collection_media_key
-                        self.logger.info(f"Found existing album '{current_album_name}' in cache. Reusing album.")
-                    else:
-                        self.logger.info(f"Album '{current_album_name}' not found in cache. Creating new album.")
 
-                for j in range(0, len(album_batch), batch_size):
-                    batch = album_batch[j : j + batch_size]
-                    if current_album_key is None:
-                        # Create the album with the first batch
-                        current_album_key = self.api.create_album(album_name=current_album_name, media_keys=batch)
-                        album_keys.append(current_album_key)
-                    else:
-                        # Add to the existing album
-                        self.api.add_media_to_album(album_media_key=current_album_key, media_keys=batch)
-                        if current_album_key not in album_keys:
-                            album_keys.append(current_album_key)
-                    progress.update(task, advance=len(batch))
+                if existing_collection:
+                    self.logger.info(f"Found existing album '{current_album_name}' in cache. Reusing album.")
+                    current_album_key = existing_collection.collection_media_key
+                    remaining = album_batch
+                else:
+                    self.logger.info(f"Album '{current_album_name}' not found in cache. Creating new album.")
+                    # Create the album with the first batch, then append the rest
+                    first_batch = album_batch[:ALBUM_BATCH_SIZE]
+                    current_album_key = self.api.create_album(album_name=current_album_name, media_keys=first_batch)
+                    progress.update(task, advance=len(first_batch))
+                    remaining = album_batch[ALBUM_BATCH_SIZE:]
+
+                album_keys.append(current_album_key)
+                self._add_media_batches(current_album_key, remaining, progress, task)
                 album_counter += 1
         return album_keys
+
+    def add_to_existing_album(self, media_keys: Sequence[str], album_id: str, show_progress: bool = False) -> str:
+        """
+        Add media items to an existing album, identified by its media key.
+
+        Args:
+            media_keys: Media keys of the media items to be added to album.
+            album_id: Media key of the target album.
+            show_progress: Whether to display progress in the console. Defaults to False.
+
+        Returns:
+            str: The album media key the items were added to.
+
+        Raises:
+            requests.HTTPError: If the API request fails.
+        """
+        if not media_keys:
+            self.logger.warning(f"No media keys to add to album {album_id}, skipping.")
+            return album_id
+
+        if len(media_keys) > ALBUM_ITEM_LIMIT:
+            self.logger.warning(f"{len(media_keys)} items exceed the album limit of {ALBUM_ITEM_LIMIT}. The api may reject items past the limit.")
+
+        progress = self._album_progress()
+        task = progress.add_task(f"[bold yellow]Adding items to album[/bold yellow] [cyan]{album_id}[/cyan]:", total=len(media_keys))
+
+        context = (show_progress and Live(progress)) or nullcontext()
+
+        with context:
+            self._add_media_batches(album_id, media_keys, progress, task)
+        return album_id
+
+    @staticmethod
+    def _album_progress() -> Progress:
+        """Build the progress bar used by the album methods."""
+        return Progress(
+            TextColumn("{task.description}"),
+            SpinnerColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+        )
+
+    def _add_media_batches(self, album_media_key: str, media_keys: Sequence[str], progress: Progress, task: TaskID) -> None:
+        """Add media keys to an existing album in api sized batches, advancing the given progress task."""
+        for i in range(0, len(media_keys), ALBUM_BATCH_SIZE):
+            batch = media_keys[i : i + ALBUM_BATCH_SIZE]
+            self.api.add_media_to_album(album_media_key=album_media_key, media_keys=batch)
+            progress.update(task, advance=len(batch))
 
     def update_cache(self, show_progress: bool = True, max_sync_cycles: int = 10):
         """

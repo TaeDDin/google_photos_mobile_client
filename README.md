@@ -1,6 +1,6 @@
-# google_photos_mobile_client
+# GPMC
 
-Google Photos client based on reverse engineered mobile API.
+Google Photos Mobile Client based on the reverse-engineered mobile API. “Mobile” refers to the API it uses, not the platforms it runs on—GPMC is a cross-platform Python library and CLI.
 
 ---
 
@@ -12,7 +12,8 @@ Google Photos client based on reverse engineered mobile API.
 
 - Unlimited uploads in original quality (can be disabled).
 - Use as a CLI tool or Python library.
-- Skips files already present in your account.
+- Skips files already present in your account (based on hash check).
+- Optional filename-based duplicate check (`--skip-existing-filenames`) to prevent re-uploading files with modified EXIF metadata if the filename already exists in the destination.
 - Upload individual files or entire directories, with optional recursive scanning.
 - Album creation based on directory structure or custom album name.
 - Smart album reuse: upload can reuse an existing album with the same name.
@@ -26,7 +27,7 @@ Google Photos client based on reverse engineered mobile API.
 Run the command:
 
 ```bash
-pip install https://github.com/xob0t/google_photos_mobile_client/archive/refs/heads/main.zip --force-reinstall
+pip install --upgrade gpmc
 ```
 
 ## Example Usage
@@ -58,8 +59,20 @@ print(output)
 gpmc "/path/to/media_file.jpg" --progress --auth_data "androidId=216e583113f43c75&app=com.google.android.app..."
 ```
 
+For programmatic consumers, `--json-progress` writes one versioned JSON object per line (NDJSON) to stderr while keeping the final result on stdout:
+
+```bash
+gpmc "/path/to/media_file.jpg" --json-progress 2>progress.ndjson
+```
+
+Each event has a stable discriminator and version, for example:
+
+```json
+{"version":1,"type":"progress","operation":"upload","phase":"uploading","path":"/path/to/media_file.jpg","filename":"media_file.jpg","bytes_completed":1048576,"bytes_total":8388608}
+```
+
 ```text
-usage: gpmc [-h] [--auth_data AUTH_DATA] [--album ALBUM] [--proxy PROXY] [--progress] [--recursive] [--threads THREADS] [--force-upload] [--delete-from-host] [--use-quota] [--saver] [--timeout TIMEOUT]
+usage: gpmc [-h] [--auth_data AUTH_DATA] [--album ALBUM | --album-id ALBUM_ID] [--proxy PROXY] [--progress] [--recursive] [--threads THREADS] [--force-upload] [--delete-from-host] [--use-quota] [--saver] [--timeout TIMEOUT]
             [--log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}] [--filter FILTER] [--exclude] [--regex] [--ignore-case] [--match-path]
             path
 
@@ -78,6 +91,7 @@ options:
                         '/foo/image1.jpg' goes to 'foo'
                         '/foo/bar/image2.jpg' goes to 'bar'
                         '/foo/bar/foo/image3.jpg' goes to 'foo' (distinct from the first 'foo' album)
+  --album-id ALBUM_ID   Add uploaded media to an existing album by its id (album media key). Cannot be combined with --album.
   --proxy PROXY         Proxy to use. Format: `protocol://username:password@host:port`
   --progress            Display upload progress.
   --recursive           Scan the directory recursively.
@@ -87,8 +101,12 @@ options:
   --use-quota           Uploaded files will count against your Google Photos storage quota.
   --saver               Upload files in storage saver quality.
   --timeout TIMEOUT     Requests timeout, seconds. Defaults to 60.
+  --skip-existing-filenames
+                        Synchronize local media cache and skip uploading files
+                        with duplicate filenames.
   --log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}
                         Set the logging level (default: INFO)
+
 
 File Filter Options:
   --filter FILTER       Filter expression.

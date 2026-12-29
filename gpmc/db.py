@@ -13,14 +13,23 @@ class Storage:
 
     def __init__(self, db_path: str | Path) -> None:
         self.conn = sqlite3.connect(db_path)
+        albums_never_synced = not self._has_table("collections")
         self._migrate()
         self._create_tables()
+        if albums_never_synced:
+            # A delta sync only returns changes, so albums that already exist would never arrive.
+            self.update_sync_tokens("", "")
+            self.set_init_state(0)
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.conn.close()
+
+    def _has_table(self, name: str) -> bool:
+        cursor = self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,))
+        return cursor.fetchone() is not None
 
     def _get_schema_version(self) -> int:
         """Get current schema version from database."""
@@ -177,6 +186,10 @@ class Storage:
             end INTEGER,
             last_activity_time_ms INTEGER
         )
+        """)
+
+        self.conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_remote_media_file_name ON remote_media (file_name)
         """)
 
         self.conn.execute("""
@@ -408,6 +421,14 @@ class Storage:
         """ """
         with self.conn:
             self.conn.execute("UPDATE state SET init_complete = ? WHERE id = 1", (state,))
+
+    def filename_exists(self, filename: str) -> bool:
+        """Check if a filename exists in remote_media."""
+        cursor = self.conn.execute(
+            "SELECT 1 FROM remote_media WHERE file_name = ? LIMIT 1",
+            (filename,)
+        )
+        return cursor.fetchone() is not None
 
     def close(self) -> None:
         """Close the database connection."""
