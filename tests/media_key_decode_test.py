@@ -3,6 +3,7 @@ import unittest
 from blackboxprotobuf import decode_message, encode_message
 
 from gpmc import message_types
+from gpmc.db_update_parser import parse_db_update
 
 # A real-shaped media key whose raw bytes also parse as a valid protobuf submessage.
 # Without an explicit typedef blackboxprotobuf prefers the message interpretation and hands
@@ -58,6 +59,42 @@ class TestMediaKeyDecoding(unittest.TestCase):
         self.assertEqual(decoded["1"]["1"], AMBIGUOUS_MEDIA_KEY)
         self.assertEqual(decoded["1"]["2"], 7)
         self.assertEqual(decoded["9"], 42)
+
+
+class TestAlbumDecoding(unittest.TestCase):
+    """Album titles such as "Emily" are valid protobuf submessages too."""
+
+    TEXT = {"type": "bytes"}
+
+    @staticmethod
+    def _message(**fields):
+        return {"type": "message", "message_typedef": {name.strip("_"): field for name, field in fields.items()}}
+
+    def test_titles_and_keys(self):
+        typedef = {"1": self._message(_3=self._message(_1=self.TEXT, _2=self._message(_5=self.TEXT, _7={"type": "int"})))}
+        for title in ("Emily", "Maria", "Archive 1", "방송", "치지직 2026"):
+            with self.subTest(title=title):
+                albums = [{"1": key.encode(), "2": {"5": name.encode(), "7": 3}} for key, name in ((AMBIGUOUS_MEDIA_KEY, title), ("plain", "other"))]
+                buf = encode_message({"1": {"3": albums}}, typedef)  # type: ignore
+                decoded, _ = decode_message(buf, message_types.LIB_STATE_RESPONSE_FIX)  # type: ignore
+                collections = parse_db_update(decoded)[3]
+                self.assertEqual([(c.collection_media_key, c.title, c.total_items) for c in collections], [(AMBIGUOUS_MEDIA_KEY, title, 3), ("plain", "other", 3)])
+
+    def test_deleted_keys(self):
+        number = {"type": "int"}
+        for deletion_type, field, key_field in ((1, "2", "1"), (2, "3", "1"), (4, "5", "2"), (6, "7", "1")):
+            with self.subTest(deletion_type=deletion_type):
+                item = {"type": "message", "message_typedef": {"1": number, field: {"type": "message", "message_typedef": {key_field: self.TEXT}}}}
+                typedef = {"1": self._message(_9=self._message(_1=item))}
+                buf = encode_message({"1": {"9": {"1": {"1": deletion_type, field: {key_field: AMBIGUOUS_MEDIA_KEY.encode()}}}}}, typedef)  # type: ignore
+                decoded, _ = decode_message(buf, message_types.LIB_STATE_RESPONSE_FIX)  # type: ignore
+                self.assertEqual(parse_db_update(decoded)[4 if deletion_type == 1 else 5], [AMBIGUOUS_MEDIA_KEY])
+
+    def test_media_key(self):
+        typedef = {"1": self._message(_2=self._message(_1=self.TEXT))}
+        buf = encode_message({"1": {"2": {"1": AMBIGUOUS_MEDIA_KEY.encode()}}}, typedef)  # type: ignore
+        decoded, _ = decode_message(buf, message_types.LIB_STATE_RESPONSE_FIX)  # type: ignore
+        self.assertEqual([item.media_key for item in parse_db_update(decoded)[2]], [AMBIGUOUS_MEDIA_KEY])
 
 
 if __name__ == "__main__":

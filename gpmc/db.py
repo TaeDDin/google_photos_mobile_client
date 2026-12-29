@@ -9,27 +9,17 @@ from .models import CollectionItem, MediaItem
 
 class Storage:
     # Database schema version - increment when schema changes
-    SCHEMA_VERSION = 3
+    SCHEMA_VERSION = 4
 
     def __init__(self, db_path: str | Path) -> None:
         self.conn = sqlite3.connect(db_path)
-        albums_never_synced = not self._has_table("collections")
         self._migrate()
-        self._create_tables()
-        if albums_never_synced:
-            # A delta sync only returns changes, so albums that already exist would never arrive.
-            self.update_sync_tokens("", "")
-            self.set_init_state(0)
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.conn.close()
-
-    def _has_table(self, name: str) -> bool:
-        cursor = self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,))
-        return cursor.fetchone() is not None
 
     def _get_schema_version(self) -> int:
         """Get current schema version from database."""
@@ -56,20 +46,23 @@ class Storage:
         """,
             (version,),
         )
-        self.conn.commit()
 
     def _migrate(self) -> None:
-        """Run migrations if needed."""
-        current_version = self._get_schema_version()
+        """Create the tables and run migrations if needed, in one transaction so that several uploads can open the cache at once."""
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            current_version = self._get_schema_version()
 
-        if current_version < 2:
-            self._migrate_v1_to_v2()
+            if current_version < 2:
+                self._migrate_v1_to_v2()
 
-        if current_version < 3:
-            self._migrate_v2_to_v3()
+            self._create_tables()
 
-        if current_version < self.SCHEMA_VERSION:
-            self._set_schema_version(self.SCHEMA_VERSION)
+            if current_version < 4:
+                self._migrate_to_v4()
+
+            if current_version < self.SCHEMA_VERSION:
+                self._set_schema_version(self.SCHEMA_VERSION)
 
     def _migrate_v1_to_v2(self) -> None:
         """
@@ -92,38 +85,33 @@ class Storage:
 
         if "state_token" in columns:
             # Already has old column names, migrate to new
-            self.conn.executescript("""
+            for statement in (
+                """
                 CREATE TABLE IF NOT EXISTS state_new (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     sync_token TEXT,
                     resume_token TEXT,
                     init_complete INTEGER
-                );
+                )
+                """,
+                """
                 INSERT OR REPLACE INTO state_new (id, sync_token, resume_token, init_complete)
-                SELECT id, state_token, page_token, init_complete FROM state;
-                DROP TABLE state;
-                ALTER TABLE state_new RENAME TO state;
-            """)
-            self.conn.commit()
+                SELECT id, state_token, page_token, init_complete FROM state
+                """,
+                "DROP TABLE state",
+                "ALTER TABLE state_new RENAME TO state",
+            ):
+                self.conn.execute(statement)
 
-    def _migrate_v2_to_v3(self) -> None:
-        """Migration v2 -> v3: add collections cache table."""
-        self.conn.execute("""
-        CREATE TABLE IF NOT EXISTS collections (
-            collection_media_key TEXT PRIMARY KEY,
-            collection_album_id TEXT,
-            title TEXT,
-            total_items INTEGER,
-            type INTEGER,
-            sort_order INTEGER,
-            is_custom_ordered INTEGER,
-            cover_item_media_key TEXT,
-            start INTEGER,
-            end INTEGER,
-            last_activity_time_ms INTEGER
-        )
-        """)
-        self.conn.commit()
+    def _migrate_to_v4(self) -> None:
+        """
+        Migration to v4: empty the cache, so that the next sync fetches everything again.
+
+        Older caches lack albums or hold broken titles, and a delta sync only returns changes.
+        """
+        self.conn.execute("DELETE FROM collections")
+        self.conn.execute("DELETE FROM remote_media")
+        self.conn.execute("UPDATE state SET sync_token = '', resume_token = '', init_complete = 0 WHERE id = 1")
 
     def _create_tables(self) -> None:
         """Create local cache tables if they don't exist."""
@@ -205,7 +193,6 @@ class Storage:
         INSERT OR IGNORE INTO state (id, sync_token, resume_token, init_complete)
         VALUES (1, '', '', 0)
         """)
-        self.conn.commit()
 
     def update(self, items: Iterable[MediaItem]) -> None:
         """Insert or update multiple MediaItems in the database."""

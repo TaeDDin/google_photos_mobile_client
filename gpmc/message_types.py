@@ -2193,8 +2193,29 @@ RESTORE_FROM_TRASH = {
     "9": {"field_order": ["1", "2"], "message_typedef": {"1": {"type": "int"}, "2": {"field_order": ["1", "2"], "message_typedef": {"1": {"type": "int"}, "2": {"type": "string"}}, "type": "message"}}, "type": "message"},
 }
 
+# File names, album titles and keys must stay text: "Emily", for one, is also a valid submessage.
 LIB_STATE_RESPONSE_FIX = {
-    "1": {"type": "message", "message_typedef": {"2": {"type": "message", "message_typedef": {"2": {"type": "message", "message_typedef": {"4": {"type": "string"}}}}}}},
+    "1": {
+        "type": "message",
+        "message_typedef": {
+            "2": {"type": "message", "message_typedef": {"1": {"type": "string"}, "2": {"type": "message", "message_typedef": {"4": {"type": "string"}}}}},
+            "3": {"type": "message", "message_typedef": {"1": {"type": "string"}, "2": {"type": "message", "message_typedef": {"5": {"type": "string"}}}}},
+            "9": {
+                "type": "message",
+                "message_typedef": {
+                    "1": {
+                        "type": "message",
+                        "message_typedef": {
+                            "2": {"type": "message", "message_typedef": {"1": {"type": "string"}}},
+                            "3": {"type": "message", "message_typedef": {"1": {"type": "string"}}},
+                            "5": {"type": "message", "message_typedef": {"2": {"type": "string"}}},
+                            "7": {"type": "message", "message_typedef": {"1": {"type": "string"}}},
+                        },
+                    }
+                },
+            },
+        },
+    },
 }
 
 # Media keys are base64-ish strings whose raw bytes occasionally parse as a valid submessage.

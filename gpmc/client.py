@@ -2,15 +2,17 @@ import mimetypes
 import os
 import re
 import signal
+import sqlite3
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import IO, Any, Literal, TypedDict
 
+import requests
 from rich.console import Group
 from rich.live import Live
 from rich.progress import (
@@ -32,13 +34,15 @@ from .db import Storage
 from .db_update_parser import parse_db_update
 from .exceptions import SyncCycleError
 from .hash_handler import calculate_sha1_hash, convert_sha1_hash
-from .models import MediaItem
+from .models import CollectionItem, MediaItem
 
 # Make Ctrl+C work for cancelling threads
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 ALBUM_ITEM_LIMIT = 20000  # Maximum number of items per album
 ALBUM_BATCH_SIZE = 500  # Number of items to add per API call
+ALBUM_LOCK_TIMEOUT = 600  # Seconds to wait for another upload to finish its album
+ALBUM_UNUSABLE_STATUSES = (400, 404, 410)  # Answers after which a cached album is replaced by a new one
 
 
 LogLevel = Literal["INFO", "DEBUG", "WARNING", "ERROR", "CRITICAL"]
@@ -821,6 +825,28 @@ class Client:
 
         return response
 
+    @contextmanager
+    def _album_lock(self) -> Iterator[None]:
+        """
+        Let one upload at a time look up and create albums, across threads and processes.
+
+        Without it, uploads that finish together all miss a new album and each create their own.
+        The lock is an SQLite write lock, which the system releases if the process dies.
+        """
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        conn = None
+        try:
+            try:
+                conn = sqlite3.connect(self.cache_dir / "album_lock.db", timeout=ALBUM_LOCK_TIMEOUT, isolation_level=None)
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as e:
+                # The media is already uploaded, so a duplicate album is better than none.
+                self.logger.warning(f"Could not lock the albums, continuing without the lock: {e}")
+            yield
+        finally:
+            if conn:
+                conn.close()
+
     def add_to_album(self, media_keys: Sequence[str], album_name: str, show_progress: bool) -> list[str]:
         """
         Add media items to one or more albums with the given name.
@@ -840,8 +866,11 @@ class Client:
 
         Raises:
             requests.HTTPError: If the API request fails.
-            ValueError: If media_keys is empty.
         """
+        if not media_keys:
+            self.logger.warning(f"No media keys to add to album {album_name}, skipping.")
+            return []
+
         album_keys = []
         album_counter = 1
 
@@ -853,12 +882,11 @@ class Client:
 
         context = (show_progress and Live(progress)) or nullcontext()
 
-        # Refresh cache before album lookup so existing albums can be reused.
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.logger.debug("Updating cache before album operation...")
-        self.update_cache(show_progress=False)
+        with self._album_lock(), context:
+            # Refresh cache before album lookup so existing albums can be reused.
+            self.logger.debug("Updating cache before album operation...")
+            self.update_cache(show_progress=False)
 
-        with context:
             for i in range(0, len(media_keys), ALBUM_ITEM_LIMIT):
                 album_batch = media_keys[i : i + ALBUM_ITEM_LIMIT]
                 # Add a suffix if media_keys will not fit into a single album
@@ -867,22 +895,49 @@ class Client:
                 with Storage(self.db_path) as storage:
                     existing_collection = storage.get_collection_by_title(current_album_name)
 
+                first_batch = album_batch[:ALBUM_BATCH_SIZE]
+                current_album_key = None
                 if existing_collection:
                     self.logger.info(f"Found existing album '{current_album_name}' in cache. Reusing album.")
-                    current_album_key = existing_collection.collection_media_key
-                    remaining = album_batch
+                    try:
+                        self.api.add_media_to_album(album_media_key=existing_collection.collection_media_key, media_keys=first_batch)
+                        current_album_key = existing_collection.collection_media_key
+                    except requests.HTTPError as e:
+                        if e.response is None or e.response.status_code not in ALBUM_UNUSABLE_STATUSES:
+                            raise
+                        self.logger.warning(f"Could not add to album '{current_album_name}', it may be deleted. Creating new album: {e}")
                 else:
                     self.logger.info(f"Album '{current_album_name}' not found in cache. Creating new album.")
-                    # Create the album with the first batch, then append the rest
-                    first_batch = album_batch[:ALBUM_BATCH_SIZE]
+
+                if current_album_key is None:
                     current_album_key = self.api.create_album(album_name=current_album_name, media_keys=first_batch)
-                    progress.update(task, advance=len(first_batch))
-                    remaining = album_batch[ALBUM_BATCH_SIZE:]
+                    self._remember_album(current_album_key, current_album_name, len(first_batch), replaced=existing_collection)
 
                 album_keys.append(current_album_key)
-                self._add_media_batches(current_album_key, remaining, progress, task)
+                progress.update(task, advance=len(first_batch))
+                self._add_media_batches(current_album_key, album_batch[ALBUM_BATCH_SIZE:], progress, task)
                 album_counter += 1
         return album_keys
+
+    def _remember_album(self, album_key: str, album_name: str, total_items: int, replaced: CollectionItem | None) -> None:
+        """Cache a new album at once, since the next sync may not return it yet."""
+        album = CollectionItem(
+            collection_media_key=album_key,
+            collection_album_id="",
+            title=album_name,
+            total_items=total_items,
+            type=1,
+            sort_order=0,
+            is_custom_ordered=False,
+            last_activity_time_ms=int(time.time() * 1000),
+        )
+        try:
+            with Storage(self.db_path) as storage:
+                if replaced:
+                    storage.delete_collections([replaced.collection_media_key])
+                storage.update_collections([album])
+        except sqlite3.Error as e:
+            self.logger.warning(f"Could not cache the new album '{album_name}': {e}")
 
     def add_to_existing_album(self, media_keys: Sequence[str], album_id: str, show_progress: bool = False) -> str:
         """
